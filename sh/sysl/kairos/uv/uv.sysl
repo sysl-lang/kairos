@@ -286,7 +286,6 @@ impl Driver for Uv
 
         if ms < 0 then None else Some(millis(long(ms)))
     end backend_timeout
-end Uv
 
 private[uv] nothing() = ()
 

@@ -326,7 +326,6 @@ impl Driver for Turns
 
     override poll(*self)
         self.polls += 1
-end Turns
 
 // Run one pass and answer how many turns of the driver it took.
 private one_pass(d: &Turns, lp: &Loop[Turns], mode: PassMode) -> int
@@ -391,7 +390,6 @@ impl Driver for Flushes
         self.polls += 1
         self.flushed = true
         if self.lets_go then self.holding = false
-end Flushes
 
 private async naps(lp: &Loop[Flushes], n: int)
     for i in 0..<n

@@ -216,7 +216,6 @@ impl ByteStream for Pipe
     close(self) = self.end match
         Piped(p) -> close_stream(p, self.reads)
         Terminal(t) -> close_stream(t, self.reads)
-end Pipe
 
 impl Drop for Pipe
     drop(self) = self.close()

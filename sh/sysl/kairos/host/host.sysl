@@ -51,4 +51,3 @@ impl Driver for Host
                     sleep(if left < slice then left else slice)
                 None -> sleep(slice)
     end idle_until
-end Host

@@ -101,4 +101,3 @@ impl Driver for Sim
                     Some(d) -> if d > self.clock then self.clock = d
                     None -> panic("the loop would sleep forever: no deadline and no interrupt scheduled")
     end idle_until
-end Sim

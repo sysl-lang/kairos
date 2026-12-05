@@ -86,7 +86,6 @@ impl Pump for PipePump
         val w = self.w
 
         () -> if f.set.swap(1) == 0 then put(w, wake_byte)
-end PipePump
 
 impl Drop for PipePump
     drop(self)
@@ -465,7 +464,6 @@ impl Driver for Fd
             if test_poll(&p, 1, 0) <= 0 then return
             if test_read(self.r, &b, 1) == 1 then self.taken += 1
     end poll
-end Fd
 
 impl Drop for Fd
     drop(self)

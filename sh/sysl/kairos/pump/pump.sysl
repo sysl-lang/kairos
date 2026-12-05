@@ -209,7 +209,6 @@ impl[D: Driver, P: Pump] Driver for Pumped[D, P]
     override waker(*self) -> &sync Fn() -> unit = self.wake_both()
 
     override quiet(*self) -> bool = self.inner.quiet()
-end Pumped[D, P]
 
 impl[D: Driver, P: Pump] Drop for Pumped[D, P]
     drop(self)
