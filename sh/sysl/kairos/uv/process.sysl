@@ -96,10 +96,8 @@ struct Process
         self.ended = Some(e)
         close_handle(self.child)
 
-        self.waiter match
-            Some(p) ->
-                self.waiter = None
-                p.finish(())
+        self.waiter.take() match
+            Some(p) -> p.finish(())
             None -> ()
 end Process
 

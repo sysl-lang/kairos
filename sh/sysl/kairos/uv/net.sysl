@@ -87,20 +87,16 @@ struct Listener
 
         self.closed = true
 
-        self.waiter match
-            Some(p) ->
-                self.waiter = None
-                p.finish(())
+        self.waiter.take() match
+            Some(p) -> p.finish(())
             None -> ()
 
     // libuv's connection callback: one more is waiting, and a task may be waiting for it.
     private ready(*self)
         self.arrived += 1
 
-        self.waiter match
-            Some(p) ->
-                self.waiter = None
-                p.finish(())
+        self.waiter.take() match
+            Some(p) -> p.finish(())
             None -> ()
 end Listener
 

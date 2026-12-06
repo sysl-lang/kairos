@@ -118,10 +118,8 @@ private[uv] async completion(p: &Pending[Result[unit, Error]]) -> Result[unit, E
 private[uv] close_stream[S: Stream](s: &S, r: &Reader)
     if !s.is_closing() then s.close()
 
-    r.reading match
-        Some(p) ->
-            r.reading = None
-            p.finish(Err(cancelled()))
+    r.reading.take() match
+        Some(p) -> p.finish(Err(cancelled()))
         None -> ()
 
 // What a task waiting on a handle that was closed under it ends with.

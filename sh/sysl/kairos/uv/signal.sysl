@@ -75,20 +75,16 @@ struct Signals
 
         self.closed = true
 
-        self.waiter match
-            Some(p) ->
-                self.waiter = None
-                p.finish(())
+        self.waiter.take() match
+            Some(p) -> p.finish(())
             None -> ()
 
     // libuv's callback: one more arrival, and a task may be waiting for it.
     private raised(*self)
         self.arrived += 1
 
-        self.waiter match
-            Some(p) ->
-                self.waiter = None
-                p.finish(())
+        self.waiter.take() match
+            Some(p) -> p.finish(())
             None -> ()
 end Signals
 

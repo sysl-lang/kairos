@@ -302,10 +302,8 @@ private[uv] struct Pending[T]
     finish(*self, v: T)
         self.result = Some(v)
 
-        self.wake match
-            Some(w) ->
-                self.wake = None
-                w()
+        self.wake.take() match
+            Some(w) -> w()
             None -> ()
 
     arm(*self, w: &Fn() -> unit)

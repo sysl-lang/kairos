@@ -64,10 +64,8 @@ struct Watch
         self.wake()
 
     private wake(*self)
-        self.waiter match
-            Some(p) ->
-                self.waiter = None
-                p.finish(())
+        self.waiter.take() match
+            Some(p) -> p.finish(())
             None -> ()
 end Watch
 

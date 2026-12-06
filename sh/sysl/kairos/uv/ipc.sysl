@@ -78,16 +78,13 @@ struct Socket
 
     /** Close it without taking it. Closing again, or after it was taken, does nothing. */
     close(*self)
-        self.sock match
+        self.sock.take() match
             Some(s) ->
-                self.sock = None
                 if !s.is_closing() then s.close()
             None -> ()
 
-    private take(*self) -> Result[&libuv.Tcp, Error] = self.sock match
-        Some(s) ->
-            self.sock = None
-            Ok(s)
+    private take(*self) -> Result[&libuv.Tcp, Error] = self.sock.take() match
+        Some(s) -> Ok(s)
         None -> Err(libuv.Error(libuv.EINVAL))
 end Socket
 

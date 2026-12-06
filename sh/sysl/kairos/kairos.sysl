@@ -228,10 +228,8 @@ struct Notifier
     private[kairos] take(*self)
         self.woken = true
 
-        self.waiter match
-            Some(w) ->
-                self.waiter = None
-                w()
+        self.waiter.take() match
+            Some(w) -> w()
             None -> ()
     end take
 

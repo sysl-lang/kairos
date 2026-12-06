@@ -20,10 +20,8 @@ private struct Latch
     fire(*self)
         self.fired = true
 
-        self.waiter match
-            Some(w) ->
-                self.waiter = None
-                w()
+        self.waiter.take() match
+            Some(w) -> w()
             None -> ()
     end fire
 
@@ -75,10 +73,8 @@ private struct Race
         if self.woken || self.expired then w() else self.waiter = Some(w)
 
     private call(*self)
-        self.waiter match
-            Some(w) ->
-                self.waiter = None
-                w()
+        self.waiter.take() match
+            Some(w) -> w()
             None -> ()
 end Race
 
