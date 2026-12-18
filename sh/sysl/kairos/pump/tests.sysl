@@ -106,7 +106,7 @@ private[pump] struct PollFd
 
 private[pump] extern "pipe" test_pipe(fds: *i32) -> i32
 private[pump] extern "read" test_read(fd: i32, p: *u8, n: usize) -> isize
-private[pump] extern "write" test_write(fd: i32, p: *u8, n: usize) -> isize
+private[pump] extern "write" test_write(fd: i32, p: *const u8, n: usize) -> isize
 private[pump] extern "close" test_close(fd: i32) -> i32
 private[pump] extern "poll" test_poll(fds: *PollFd, n: usize, ms: i32) -> i32
 

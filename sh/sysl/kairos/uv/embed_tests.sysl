@@ -225,7 +225,7 @@ end timeout_reads_the_backend
 
 // The peer's end of the channel is written straight through the descriptor, so its bytes and its end
 // of stream are in the kernel before the loop takes a single turn.
-private extern "write" fd_write(fd: i32, p: *u8, n: usize) -> isize
+private extern "write" fd_write(fd: i32, p: *const u8, n: usize) -> isize
 private extern "read" fd_read(fd: i32, p: *u8, n: usize) -> isize
 private extern "shutdown" fd_shutdown(fd: i32, how: i32) -> i32
 private extern "close" fd_close(fd: i32) -> i32

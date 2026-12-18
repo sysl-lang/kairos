@@ -327,6 +327,6 @@ private const poll_in: i16 = 1
 
 private extern "pipe" os_pipe(fds: *i32) -> i32
 private extern "read" os_read(fd: i32, p: *u8, n: usize) -> isize
-private extern "write" os_write(fd: i32, p: *u8, n: usize) -> isize
+private extern "write" os_write(fd: i32, p: *const u8, n: usize) -> isize
 private extern "close" os_close(fd: i32) -> i32
 private extern "poll" os_poll(fds: *PollFd, n: usize, ms: i32) -> i32
