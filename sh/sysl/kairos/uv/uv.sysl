@@ -19,6 +19,7 @@ module sh.sysl.kairos.uv
 // dependency; with it off, nothing here is compiled and nothing of libuv is linked.
 
 import sh.sysl.libuv
+import sysl.buf.{Buf, buf}
 import sysl.time.{Duration, millis}
 import sysl.posix.time.{monotonic, sleep}
 import sh.sysl.libuv.Handle
@@ -321,4 +322,37 @@ private[uv] async settled[T](p: &Pending[T]) -> T
     await park((w) -> p.arm(w))
 
     p.result.expect("a park is woken only by its operation's answer")
+
+/** The tasks waiting for one handle's next event, in the order they began.
+ *
+ * **An event wakes every one of them, and each looks again at what it waits for**: the first to be
+ * stepped takes what arrived, and the others wait once more. So no event is lost to a task that was
+ * woken and then dropped, and a close ends them all.
+ */
+private[uv] struct Waiters
+    private parked: Buf[&Pending[unit]]
+
+    // Taken out first, since a waker may be the one to begin the next wait.
+    wake(*self)
+        val woken = self.parked
+
+        self.parked = buf()
+        for p in woken do p.finish(())
+
+    private leave(*self, p: &Pending[unit])
+        for i in 0..<self.parked.len()
+            if &*self.parked[i] == &*p
+                self.parked.remove(i)
+                return
+end Waiters
+
+private[uv] waiters() -> &Waiters = Waiters(buf())
+
+/** Park until the next event. The caller asks again afterwards for what it waits for. */
+private[uv] async woken(w: &Waiters)
+    val p: &Pending[unit] = pending()
+
+    w.parked.push(p)
+    defer w.leave(p)
+    await settled(p)
 #endif

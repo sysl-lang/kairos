@@ -32,11 +32,13 @@ struct Watch
     private watcher: &libuv.FsEvent
     private queue: Buf[Result[FsChange, Error]]
     private closed: bool
-    private waiter: Option[&Pending[unit]]
+    private waiters: &Waiters
+    private waiting: usize
 
     /** A task that ends with the next change -- or at once, with one that arrived while nobody
      * waited. A failure the backend reports later arrives here as an `Err`. Dropping the task leaves
-     * the change for the next `next`. After `close` it ends with `ECANCELED`.
+     * the change for the next `next`. After `close` it ends with `ECANCELED`. Several may wait at
+     * once, and each change ends one of them.
      */
     next(&self) -> Task[Result[FsChange, Error]] = next_change(self)
 
@@ -46,7 +48,7 @@ struct Watch
 
         Ok(w.path()?)
 
-    /** Stop watching. A task waiting in `next` ends with `ECANCELED`; changes already queued are
+    /** Stop watching. Every task waiting in `next` ends with `ECANCELED`; changes already queued are
      * dropped. Closing again does nothing.
      */
     close(*self)
@@ -54,19 +56,14 @@ struct Watch
 
         self.closed = true
         self.queue.clear()
-        self.wake()
+        self.waiters.wake()
 
     // libuv's callback: one more change, and a task may be waiting for it.
     private raised(*self, r: Result[FsChange, Error])
         if self.closed then return
 
         self.queue.push(r)
-        self.wake()
-
-    private wake(*self)
-        self.waiter.take() match
-            Some(p) -> p.finish(())
-            None -> ()
+        self.waiters.wake()
 end Watch
 
 impl Drop for Watch
@@ -74,7 +71,7 @@ impl Drop for Watch
 
 private[uv] watch_on(lp: &libuv.Loop, path: string, recursive: bool) -> Result[&Watch, Error]
     val w = libuv.fs_event(lp)?
-    var s: &Watch = Watch(w, buf(), false, None)
+    var s: &Watch = Watch(w, buf(), false, waiters(), 0)
 
     // Weak, as a listener's callback is: the handle would otherwise hold the watcher for ever.
     val held: weak Watch = s
@@ -93,24 +90,24 @@ end watch_on
 
 private async next_change(s: &Watch) -> Result[FsChange, Error]
     if s.queue.is_empty() && !s.closed
-        val p: &Pending[unit] = pending()
         val w = s.watcher
 
         // Counted by the loop only while it is awaited.
         w.keep()
-        s.waiter = Some(p)
+        s.waiting += 1
         defer waited(s)
-        await settled(p)
+
+        while s.queue.is_empty() && !s.closed do await woken(s.waiters)
 
     if s.closed then return Err(cancelled())
-    if s.queue.is_empty() then return Err(cancelled())
 
     s.queue.remove(0)
 end next_change
 
+// The last task to stop waiting is the one that stops the loop counting the watcher.
 private waited(s: &Watch)
     val w = s.watcher
 
-    s.waiter = None
-    if !w.is_closing() then w.unref()
+    s.waiting -= 1
+    if s.waiting == 0 && !w.is_closing() then w.unref()
 #endif

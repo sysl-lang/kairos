@@ -1,0 +1,433 @@
+module sh.sysl.kairos.uv
+#if feature_uv
+@requires(posix)
+@tests
+
+// No task waits for ever: what an operation begun on a closed handle answers, what a close does to
+// every task waiting on the handle, and what each of several tasks waiting on one handle gets.
+//
+// **Every wait here is under a limit**, so a task nothing wakes fails its test rather than holding up
+// the ones after it. Ports are the kernel's to choose, on the loopback.
+
+import sh.sysl.libuv
+import sh.sysl.libuv.ip4
+import sh.sysl.kairos.{Loop, NoWait, event_loop}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
+import sysl.time.millis
+
+private localhost(port: int) -> libuv.Address = ip4("127.0.0.1", port).expect("a loopback address")
+
+private heard_text(bytes: []const u8) -> string = from_utf8_lossy(bytes)
+
+// `t`'s answer, which has to come within a limit far past what any of these takes.
+private within[T](lp: &Loop[Uv], t: Task[T]) -> T =
+    lp.block_on(lp.timeout(millis(3000), t)).expect("ran").expect("the task ended in time")
+
+private refusal[T](lp: &Loop[Uv], t: Task[Result[T, Error]]) -> string = within(lp, t) match
+    Err(e) -> e.name()
+    Ok(_) -> "an answer"
+
+private settle(lp: &Loop[Uv]) = lp.block_on(lp.sleep(millis(30))).expect("slept")
+
+private dial(io: &Uv, lp: &Loop[Uv], l: &Listener) -> &Connection =
+    within(lp, io.connect(localhost(l.port().expect("a port")))).expect("connected")
+
+// What each of several tasks ended with, in the order they ended.
+private struct Answers
+    lines: Buf[string]
+
+private answers() -> &Answers = Answers(buf())
+
+private async note[T](who: string, t: Task[Result[T, Error]], out: &Answers)
+    val got = await t
+
+    out.lines.push(got match
+        Err(e) -> s"$who ${e.name()}"
+        Ok(_) -> s"$who ok")
+
+private extern "dup" dup_one(fd: i32) -> i32
+private extern "close" close_one(fd: i32) -> i32
+
+// The descriptor the kernel would hand out next, which rises with every one left open.
+private next_free() -> i32
+    val fd = dup_one(2)
+
+    assert(fd >= 0, "a descriptor to probe with")
+    close_one(fd)
+    fd
+
+// -- A listener ------------------------------------------------------------------------------------
+
+@test("an accept begun on a closed listener ends with ECANCELED")
+accept_begun_after_close()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(localhost(0)).expect("listening")
+
+    l.close()
+    assert_eq(refusal(lp, l.accept()), "ECANCELED")
+    lp.run()
+    assert_eq(refusal(lp, l.accept()), "ECANCELED", "and once the socket has finished closing")
+
+@test("an accept made before a close and first stepped after it ends with ECANCELED")
+accept_stepped_after_close()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(localhost(0)).expect("listening")
+    val out = answers()
+
+    lp.spawn(note("spawned", l.accept(), out))
+    l.close()
+    settle(lp)
+    assert_eq(out.lines.view(), ["spawned ECANCELED"])
+    lp.run()
+
+@test("closing a listener ends every accept waiting on it with ECANCELED")
+close_ends_every_accept()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(localhost(0)).expect("listening")
+    val out = answers()
+
+    lp.spawn(note("first", l.accept(), out))
+    lp.spawn(note("second", l.accept(), out))
+    settle(lp)
+    assert_eq(out.lines.len(), 0)
+
+    l.close()
+    settle(lp)
+    assert_eq(out.lines.view(), ["first ECANCELED", "second ECANCELED"])
+    lp.run()
+
+@test("a connection that arrived and was not accepted is closed with its listener")
+close_with_a_connection_arrived()
+    val io = uv()
+    val lp = event_loop(io)
+
+    // libuv opens one descriptor of its own with a loop's first stream and keeps it, so a stream
+    // comes and goes before the count begins.
+    io.listen(localhost(0)).expect("listening").close()
+    lp.run()
+
+    val before = next_free()
+    val l = io.listen(localhost(0)).expect("listening")
+    val taken = dial(io, lp, l)
+    val queued = dial(io, lp, l)
+
+    settle(lp)
+    l.close()
+    assert_eq(refusal(lp, l.accept()), "ECANCELED")
+
+    // Each client hears that its connection has gone, as an end or as a reset.
+    for c in [taken, queued]
+        within(lp, c.read()) match
+            Ok(bytes) -> assert_eq(bytes.len, 0)
+            Err(e) -> assert_eq(e.name(), "ECONNRESET")
+
+        c.close()
+
+    lp.run()
+    assert_eq(next_free(), before, "every descriptor was closed")
+end close_with_a_connection_arrived
+
+@test("an accept woken by a connection and not yet stepped when its listener closes")
+close_after_the_wake()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(localhost(0)).expect("listening")
+    val t = l.accept()
+
+    assert(!step(t, () -> ()), "the accept waits")
+
+    val client = dial(io, lp, l)
+
+    settle(lp)
+    l.close()
+    assert_eq(refusal(lp, t), "ECANCELED")
+    client.close()
+    lp.run()
+
+@test("two accepts waiting on one listener each get a connection")
+two_accepts_are_both_served()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(localhost(0)).expect("listening")
+    val out = answers()
+
+    lp.spawn(note("first", l.accept(), out))
+    lp.spawn(note("second", l.accept(), out))
+    settle(lp)
+
+    val a = dial(io, lp, l)
+
+    settle(lp)
+    assert_eq(out.lines.view(), ["first ok"])
+
+    val b = dial(io, lp, l)
+
+    settle(lp)
+    assert_eq(out.lines.view(), ["first ok", "second ok"])
+
+    for c in [a, b]
+        c.close()
+
+    l.close()
+    lp.run()
+end two_accepts_are_both_served
+
+@test("dropping one of two accepts leaves the other waiting for the connection")
+dropping_one_accept_keeps_the_other()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(localhost(0)).expect("listening")
+    val out = answers()
+    val dropped = lp.spawn(note("dropped", l.accept(), out))
+
+    lp.spawn(note("kept", l.accept(), out))
+    settle(lp)
+    lp.abort(dropped)
+
+    val c = dial(io, lp, l)
+
+    settle(lp)
+    assert_eq(out.lines.view(), ["kept ok"])
+    c.close()
+    l.close()
+    lp.run()
+
+@test("an accept whose connection a later one took goes on waiting")
+a_later_accept_takes_the_connection()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(localhost(0)).expect("listening")
+    val early = l.accept()
+
+    assert(!step(early, () -> ()), "the accept waits")
+
+    val a = dial(io, lp, l)
+
+    settle(lp)
+    within(lp, l.accept()).expect("the later accept").close()
+    assert(!step(early, () -> ()), "nothing is left for the early one")
+
+    // The step above left a waker that does nothing, so the connection is there before the next one.
+    val b = dial(io, lp, l)
+
+    settle(lp)
+    within(lp, early).expect("the next connection").close()
+    a.close()
+    b.close()
+    l.close()
+    lp.run()
+end a_later_accept_takes_the_connection
+
+private accept_left_waiting()
+    val lp = event_loop(uv())
+    val l = uv().listen(localhost(0)).expect("listening")
+
+    lp.spawn(note("left", l.accept(), answers()))
+    lp.pass(NoWait)
+
+// TODO: un-ignore when destroying a parked task while its owner's other fields are still to be let go
+// of no longer faults in the sysl runtime (`arc.reap`).
+@test("a loop dropped with an accept waiting destroys the task",
+      ignore: "sysl's arc.reap reads null when a task is destroyed ahead of another field")
+loop_dropped_with_an_accept_waiting() = accept_left_waiting()
+
+// -- A stream --------------------------------------------------------------------------------------
+
+private begun_after_close[S: ByteStream](lp: &Loop[Uv], s: &S)
+    s.close()
+    assert_eq(refusal(lp, s.read()), "ECANCELED")
+    assert(refusal(lp, s.write("late".bytes)) != "an answer", "a write on a closed stream is refused")
+    assert(refusal(lp, s.shutdown()) != "an answer", "a shutdown of a closed stream is refused")
+
+@test("a read, a write and a shutdown begun on a closed connection or pipe all end")
+stream_operations_after_close()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(localhost(0)).expect("listening")
+    val c = dial(io, lp, l)
+    val (a, b) = io.socket_pair().expect("a pair")
+
+    begun_after_close(lp, c)
+    begun_after_close(lp, a)
+    begun_after_close(lp, b)
+    l.close()
+    lp.run()
+
+@test("a read begun while another waits is refused, and the first still gets the bytes")
+second_read_is_refused()
+    val io = uv()
+    val lp = event_loop(io)
+    val (a, b) = io.socket_pair().expect("a pair")
+    val first = b.read()
+
+    assert(!step(first, () -> ()), "the read waits")
+
+    val again = refusal(lp, b.read())
+
+    within(lp, a.write("one".bytes)).expect("written")
+    assert_eq(heard_text(within(lp, first).expect("read")), "one")
+    assert_eq(again, "EBUSY")
+
+    a.close()
+    b.close()
+    lp.run()
+
+@test("a read begun once an earlier one has its bytes gets the next ones")
+read_after_a_delivered_one()
+    val io = uv()
+    val lp = event_loop(io)
+    val (a, b) = io.socket_pair().expect("a pair")
+    val first = b.read()
+
+    assert(!step(first, () -> ()), "the read waits")
+    within(lp, a.write("one".bytes)).expect("written")
+    settle(lp)
+
+    val second = b.read()
+
+    assert(!step(second, () -> ()), "the second read waits")
+    assert_eq(heard_text(within(lp, first).expect("read")), "one")
+
+    within(lp, a.write("two".bytes)).expect("written")
+    assert_eq(heard_text(within(lp, second).expect("read")), "two")
+
+    a.close()
+    b.close()
+    lp.run()
+end read_after_a_delivered_one
+
+// Two channels joined to each other.
+private channels(io: &Uv) -> (&Pipe, &Pipe)
+    val (a, b) = libuv.socket_pair().expect("a socket pair")
+
+    (io.channel(a).expect("a channel"), io.channel(b).expect("a channel"))
+
+@test("read_handles and write_handle begun on a closed channel both end")
+channel_operations_after_close()
+    val io = uv()
+    val lp = event_loop(io)
+    val (a, b) = channels(io)
+    val (near, far) = io.socket_pair().expect("a pair")
+
+    a.close()
+    assert_eq(refusal(lp, a.read_handles()), "ECANCELED")
+    assert(refusal(lp, a.write_handle("x".bytes, PassPipe(near))) != "an answer", "it is refused")
+
+    for p in [b, near, far]
+        p.close()
+
+    lp.run()
+
+@test("a read_handles begun while another waits is refused, and the first still gets the message")
+second_read_handles_is_refused()
+    val io = uv()
+    val lp = event_loop(io)
+    val (a, b) = channels(io)
+    val first = b.read_handles()
+
+    assert(!step(first, () -> ()), "the read waits")
+
+    val again = refusal(lp, b.read_handles())
+    val plain = refusal(lp, b.read())
+
+    within(lp, a.write("one".bytes)).expect("written")
+    assert_eq(heard_text(within(lp, first).expect("read").bytes), "one")
+    assert_eq(again, "EBUSY")
+    assert_eq(plain, "EBUSY")
+
+    a.close()
+    b.close()
+    lp.run()
+
+// -- Signals, watchers and children ----------------------------------------------------------------
+
+@test("two tasks waiting on one signal watcher each get an arrival, and closing ends both")
+two_signal_waits()
+    val io = uv()
+    val lp = event_loop(io)
+    val s = io.signals(libuv.SIGUSR2).expect("watching")
+    val out = answers()
+
+    lp.spawn(note("first", s.next(), out))
+    lp.spawn(note("second", s.next(), out))
+    settle(lp)
+
+    libuv.kill(libuv.pid(), libuv.SIGUSR2).expect("sent")
+    settle(lp)
+    assert_eq(out.lines.view(), ["first ok"])
+
+    lp.spawn(note("third", s.next(), out))
+    settle(lp)
+    s.close()
+    settle(lp)
+    assert_eq(out.lines.view(), ["first ok", "second ECANCELED", "third ECANCELED"])
+    assert_eq(refusal(lp, s.next()), "ECANCELED")
+    lp.run()
+end two_signal_waits
+
+@test("a signal watcher keeps the loop alive until the last task waiting on it goes")
+signal_waits_hold_the_loop()
+    val io = uv()
+    val lp = event_loop(io)
+    val s = io.signals(libuv.SIGUSR2).expect("watching")
+    val first = s.next()
+    val second = lp.spawn(note("second", s.next(), answers()))
+
+    assert(!step(first, () -> ()), "the first waits")
+    lp.pass(NoWait)
+    assert(io.on_loop().alive(), "two wait")
+
+    lp.abort(second)
+    assert(io.on_loop().alive(), "one still waits")
+
+    s.background()
+    assert(!io.on_loop().alive(), "it waits in the background")
+    s.keep()
+    assert(io.on_loop().alive(), "it is counted again")
+
+    s.close()
+    assert_eq(refusal(lp, first), "ECANCELED")
+    lp.run()
+end signal_waits_hold_the_loop
+
+@test("closing a path's watcher ends every task waiting on it, and one begun afterwards")
+two_watch_waits()
+    val io = uv()
+    val lp = event_loop(io)
+    val w = io.watch("/tmp").expect("watching")
+    val out = answers()
+    val first = w.next()
+    val second = w.next()
+
+    assert(!step(first, () -> ()), "the first waits")
+    assert(!step(second, () -> ()), "the second waits")
+    w.close()
+    assert_eq(refusal(lp, first), "ECANCELED")
+    assert_eq(refusal(lp, second), "ECANCELED")
+    assert_eq(refusal(lp, w.next()), "ECANCELED")
+    lp.run()
+    assert(!io.on_loop().alive(), "nothing is left on libuv's loop")
+
+private async note_exit(p: &Process, out: &Answers)
+    val how = await p.exit()
+
+    out.lines.push(s"exited ${how.status}")
+
+@test("every task waiting for a child hears how it ended")
+two_exit_waits()
+    val io = uv()
+    val lp = event_loop(io)
+    val p = io.spawn("/bin/sh", ["-c", "sleep 0.05; exit 7"]).expect("spawned")
+    val out = answers()
+
+    lp.spawn(note_exit(p, out))
+    lp.spawn(note_exit(p, out))
+    within(lp, note_exit(p, out))
+    settle(lp)
+    assert_eq(out.lines.view(), ["exited 7", "exited 7", "exited 7"])
+    lp.run()
+#endif

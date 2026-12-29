@@ -400,9 +400,12 @@ lp.run()
 or consumer state does not traverse libuv handle storage.
 
 A failure is libuv's own `Error` (`e.name()` is `ENOENT`, `ECANCELED`, …). `close` on a connection,
-listener, pipe or signal watcher ends a task waiting on it with `ECANCELED`. Closing twice does nothing, and a connection
-or listener dropped without being closed is closed then, so a forgotten `close` leaks no descriptor
-and does not keep the loop alive.
+listener, pipe, signal watcher or path watcher ends every task waiting on it with `ECANCELED`, and an
+`accept`, `read` or `next` begun after it ends so at once. A connection that arrived and was not
+accepted is closed with its listener. Several tasks may wait in `accept`, `next` or `exit` at once;
+a stream has one `read` waiting at a time, and another is refused with `EBUSY`. Closing twice
+does nothing, and a connection or listener dropped without being closed is closed then,
+so a forgotten `close` leaks no descriptor and does not keep the loop alive.
 
 `idle_until` runs libuv once, with a libuv timer set for the deadline, so a socket wakes the loop as
 a source does. `busy` is libuv's own answer to whether its loop is alive — an open listener, a read

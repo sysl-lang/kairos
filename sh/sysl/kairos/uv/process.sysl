@@ -55,7 +55,7 @@ struct Exit
 struct Process
     private child: &libuv.Process
     private ended: Option[Exit]
-    private waiter: Option[&Pending[unit]]
+    private waiters: &Waiters
     private pipes: []Option[&Pipe]
 
     /** The child's process id. */
@@ -87,7 +87,7 @@ struct Process
     pipe(self, fd: int) -> Option[&Pipe] = if fd < 0 || fd >= int(self.pipes.len) then None else self.pipes[fd]
 
     /** A task that ends when the child has exited, with how it ended -- at once if it already has.
-     * One task waits at a time; dropping it leaves the child running.
+     * Several may wait at once, and each hears it; dropping one leaves the child running.
      */
     exit(&self) -> Task[Exit] = exit_of(self)
 
@@ -95,10 +95,7 @@ struct Process
     private exited(*self, e: Exit)
         self.ended = Some(e)
         close_handle(self.child)
-
-        self.waiter.take() match
-            Some(p) -> p.finish(())
-            None -> ()
+        self.waiters.wake()
 end Process
 
 // Every handle here that is not a stream closes through this, so closing twice is safe.
@@ -121,7 +118,7 @@ private[uv] spawn_on(lp: &libuv.Loop, file: string, args: []const string, env: [
     for i in 0..<extra.len do pipes.push(slot(lp, extra[i], i32(i + 3), both, slots)?)
 
     val child = libuv.spawn(file, args, ignore_exit, slots.view(), cwd, env, 0, lp)?
-    var p: &Process = Process(child, None, None, pipes.into_view())
+    var p: &Process = Process(child, None, waiters(), pipes.into_view())
 
     // Weak, or the handle -- which the loop holds until it is closed -- would hold the process, and a
     // process nobody holds any more would never go. Once it has, the exit closes the handle alone.
@@ -193,12 +190,7 @@ private slot(lp: &libuv.Loop, s: Stdio, fd: i32, flags: i32, slots: Buf[libuv.St
 end slot
 
 private async exit_of(p: &Process) -> Exit
-    if p.ended.is_none()
-        val w: &Pending[unit] = pending()
-
-        p.waiter = Some(w)
-        defer p.waiter = None
-        await settled(w)
+    while p.ended.is_none() do await woken(p.waiters)
 
     p.ended.expect("a waiter is woken only by the exit")
 #endif

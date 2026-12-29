@@ -66,10 +66,11 @@ struct Listener
     private[uv] sock: &libuv.Tcp
     private arrived: usize
     private closed: bool
-    private waiter: Option[&Pending[unit]]
+    private waiters: &Waiters
 
-    /** A task that ends with the next connection. Dropping it leaves that connection queued for
-     * the next `accept`.
+    /** A task that ends with the next connection, or with `ECANCELED` once the listener is closed,
+     * whether that is before the task begins or while it waits. Dropping it leaves that connection
+     * queued for the next `accept`. Several may wait at once, and each connection ends one of them.
      */
     accept(&self) -> Task[Result[&Connection, Error]] = accept_from(self)
 
@@ -79,25 +80,21 @@ struct Listener
 
         Ok(s.sockname()?.port())
 
-    /** Stop listening. A task waiting in `accept` ends with `ECANCELED`. Closing again does nothing,
-     * and a listener dropped without being closed is closed then.
+    /** Stop listening. Every task waiting in `accept` ends with `ECANCELED`, and so does an `accept`
+     * begun afterwards. **A connection that arrived and was not accepted is closed too**, and no
+     * `accept` answers it. Closing again does nothing, and a listener dropped without being closed is
+     * closed then.
      */
     close(*self)
         close_tcp(self.sock)
 
         self.closed = true
-
-        self.waiter.take() match
-            Some(p) -> p.finish(())
-            None -> ()
+        self.waiters.wake()
 
     // libuv's connection callback: one more is waiting, and a task may be waiting for it.
     private ready(*self)
         self.arrived += 1
-
-        self.waiter.take() match
-            Some(p) -> p.finish(())
-            None -> ()
+        self.waiters.wake()
 end Listener
 
 // The socket's connection callback holds the listener only weakly (`listen_on`), so the listener
@@ -137,7 +134,7 @@ end listen_on
  * over a channel. It is closed if it cannot listen.
  */
 private[uv] listening(s: &libuv.Tcp, backlog: int) -> Result[&Listener, Error]
-    var l: &Listener = Listener(s, 0, false, None)
+    var l: &Listener = Listener(s, 0, false, waiters())
 
     // Weak, or the socket -- which the loop holds until it is closed -- would hold the listener,
     // and a listener nobody closed would never go.
@@ -158,12 +155,7 @@ end listening
 private[uv] connection_of(s: &libuv.Tcp) -> &Connection = Connection(s, reader())
 
 private async accept_from(l: &Listener) -> Result[&Connection, Error]
-    if l.arrived == 0
-        val p: &Pending[unit] = pending()
-
-        l.waiter = Some(p)
-        defer l.waiter = None
-        await settled(p)
+    while l.arrived == 0 && !l.closed do await woken(l.waiters)
 
     if l.closed then return Err(cancelled())
 

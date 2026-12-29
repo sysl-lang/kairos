@@ -38,6 +38,8 @@ import sysl.slices.copy
 trait ByteStream
     /** A task that ends with the next bytes that arrived -- at most 64 KiB -- or with an empty slice
      * once the other end has closed its writing half. Dropping it before it ends consumes nothing.
+     * One read waits at a time: another begun meanwhile ends with `EBUSY`, and the first goes on
+     * waiting. One begun on a closed stream ends with `ECANCELED`.
      */
     read(self) -> Task[Result[[]u8, Error]]
 
@@ -59,33 +61,49 @@ trait ByteStream
     close(self)
 end ByteStream
 
-/** The read a stream has in flight, if any: where `close` finds the task to end with `ECANCELED`. */
+/** The read a stream has in flight, if any: where `close` finds the task to end with `ECANCELED`, and
+ * what says a second read would take the first one's bytes. A read that has its answer is no longer
+ * in flight, though its task has yet to be stepped.
+ */
 private[uv] struct Reader
     reading: Option[&Pending[Result[[]u8, Error]]]
 
 private[uv] reader() -> &Reader = Reader(None)
 
+/** Why a read on `s` cannot begin, if it cannot. */
+private[uv] unreadable[S: Stream](s: &S, r: &Reader) -> Option[Error] =
+    if s.is_closing() then Some(cancelled())
+    else if r.reading.is_some() then Some(libuv.Error(libuv.EBUSY))
+    else None
+
 private[uv] async read_stream[S: Stream](s: &S, r: &Reader) -> Result[[]u8, Error]
-    if s.is_closing() then return Err(cancelled())
+    unreadable(s, r) match
+        Some(e) -> return Err(e)
+        None -> ()
 
     val p: &Pending[Result[[]u8, Error]] = pending()
 
     s.read_start((got) ->
         _ = s.read_stop()   // already delivered: a stop that fails changes nothing the task reports
+        r.reading = None
         p.finish(got match
             libuv.Data(bytes) -> Ok(copy_of(bytes))
             libuv.End -> Ok([0; 0])
             libuv.Failed(e) -> Err(e)))?
 
     r.reading = Some(p)
-    defer stop_reading(s, r)
+    defer stop_reading(s, r, p)
 
     await settled(p)
 end read_stream
 
-private[uv] stop_reading[S: Stream](s: &S, r: &Reader)
+// Abandon the read `p` waits for. One already answered has nothing to stop, and the read in flight
+// then, if there is one, is another task's.
+private[uv] stop_reading[S: Stream](s: &S, r: &Reader, p: &Pending[Result[[]u8, Error]])
+    if p.result.is_some() then return
+
     r.reading = None
-    if !s.is_closing() then _ = s.read_stop()   // abandoning a read: there is no one to report to
+    if !s.is_closing() then _ = s.read_stop()   // there is no one to report a failure to
 
 // **A write and a shutdown are issued at the call, and the task only reports how they ended.** libuv
 // queues them in the order they were issued, so `write(a)`, `write(b)`, `shutdown()` from one turn go
