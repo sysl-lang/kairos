@@ -176,13 +176,25 @@ struct Pipe
      * Empty `bytes` are `EINVAL` too: a handle travels attached to them, and the other end would
      * read none as the end of the stream.
      *
-     * What crosses is a duplicate of the descriptor: **this side still has its own, and still closes
-     * it -- but only once the other end has TAKEN it**, which a reply over the channel says. The task
-     * ends when the descriptor is in the kernel's hands, not the other process's: until it is
+     * What crosses is a duplicate of the descriptor: **this side still has its own, and a copy has to
+     * stay open here until the other end has TAKEN it**, which a reply over the channel says. The
+     * task ends when the descriptor is in the kernel's hands, not the other process's: until it is
      * received it is in flight, and an in-flight socket whose last open copy is closed can be
      * destroyed by the kernel's collector for descriptors in flight. macOS does this when another
      * process triggers a collection at the wrong moment, so a listener closed straight after
-     * `write_handle` reaches the child dead often enough under load.
+     * `write_handle`, with no other copy, reaches the child dead often enough under load.
+     *
+     * **The copy to hold is `h.keep()`, not `h` itself**:
+     *
+     *     val kept = PassListener(l).keep()?
+     *     (await ch.write_handle("listen".bytes, PassListener(l)))?
+     *     l.close()                       // the write has ended
+     *     _ = (await ch.read())?          // the other end says it has the listener
+     *     kept.close()
+     *
+     * A `Listener` left open goes on accepting whenever the loop turns, and takes connections meant
+     * for the other process; a `Kept` takes none. `h` stays open until the write ends, since a write
+     * still queued has yet to send its descriptor.
      */
     write_handle(self, bytes: []const u8, h: Passing) -> Task[Result[unit, Error]]
         val ch = self.channel_end()
@@ -202,7 +214,7 @@ struct Pipe
     read_handles(self) -> Task[Result[Message, Error]] = read_handles_on(self.channel_end(), self.reads)
 
     // The pipe under this end, which only a channel's is worth asking for: a terminal has none.
-    private channel_end(self) -> Option[&libuv.Pipe] = self.end match
+    private[uv] channel_end(self) -> Option[&libuv.Pipe] = self.end match
         Piped(p) -> Some(p)
         Terminal(_) -> None
 end Pipe

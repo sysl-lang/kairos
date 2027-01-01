@@ -7,20 +7,26 @@ module sh.sysl.kairos.uv
 //     // the parent
 //     val p = io.spawn(exe, ["--worker"], extra = [Channel])?
 //     val ch = p.pipe(3).expect("a channel")
+//     val kept = PassListener(l).keep()?
 //     (await ch.write_handle("listen".bytes, PassListener(l)))?
+//     l.close()
+//     _ = (await ch.read())?                  // the child has it
+//     kept.close()
 //
 //     // the child
 //     val ch = io.channel(3)?
 //     val m = (await ch.read_handles())?
+//     (await ch.write("ready".bytes))?
 //     m.handles[0] match
 //         PassedSocket(s) -> serve(s.listen()?)
 //         PassedPipe(_) -> ...
 //
 // **What crosses is a descriptor, duplicated by the kernel**, so each side has a working handle
 // afterwards and each closes its own. That is how a supervisor spreads one listening socket over its
-// workers, or hands each an accepted connection. **The sender closes its copy only once the other
-// end says it has the handle**, never as soon as `write_handle` returns: a descriptor still in flight
-// whose last open copy is closed can be destroyed by the kernel (`write_handle`).
+// workers, or hands each an accepted connection. **The sender holds a copy open until the other end
+// says it has the handle**: a descriptor still in flight whose last open copy is closed can be
+// destroyed by the kernel (`write_handle`). `Passing.keep` is that copy, a bare descriptor no loop
+// knows of, so the handle itself can be closed as soon as the write ends.
 //
 // **A pending handle is taken in the read that carried it.** libuv keeps it only as long as the read
 // callback runs, so `read_handles` accepts every one there and hands them over with the bytes; a
@@ -29,6 +35,26 @@ module sh.sysl.kairos.uv
 import sh.sysl.libuv
 import sh.sysl.libuv.{Handle, Stream}
 import sysl.buf.{Buf, buf}
+
+private extern "fcntl" c_fcntl(fd: i32, cmd: i32, ...) -> i32
+private extern "close" c_close(fd: i32) -> i32
+
+// `F_DUPFD_CLOEXEC` is each kernel's own number, so a system not named here does not compile rather
+// than ask for something else.
+#if macos
+private const DUPFD_CLOEXEC: i32 = 67
+#elif linux || android
+private const DUPFD_CLOEXEC: i32 = 1030
+#endif
+
+// `errno` is a macro in C; this is the function it calls.
+#if bsd
+private extern "__error" errno_location() -> *i32
+#elif android
+private extern "__errno" errno_location() -> *i32
+#else
+private extern "__errno_location" errno_location() -> *i32
+#endif
 
 /** What `write_handle` sends beside its bytes. */
 enum Passing
@@ -40,6 +66,48 @@ enum Passing
 
     /** A pipe or a Unix-domain socket -- not a terminal. */
     PassPipe(p: &Pipe)
+
+    /** A second descriptor for the same socket or pipe, which holds it open after the handle itself
+     * is closed: what `write_handle` needs held until the other end has taken what it was sent.
+     *
+     * It belongs to no loop. Nothing is read from it or accepted on it, and a loop with nothing else
+     * left finishes. No child inherits it, one started by another thread meanwhile included. `EBADF`
+     * for a handle that has been closed, and `EINVAL` for a terminal.
+     */
+    keep(self) -> Result[&Kept, Error] = self match
+        PassConnection(c) -> kept_of(c.sock)
+        PassListener(l) -> kept_of(l.sock)
+        PassPipe(p) -> p.channel_end() match
+            Some(it) -> kept_of(it)
+            None -> Err(libuv.Error(libuv.EINVAL))
+end Passing
+
+/** A descriptor that holds a socket or a pipe open and does nothing else: what `Passing.keep`
+ * answers. **The other end of a connection or a pipe reads no end of the stream while it is open**,
+ * and a listener's port stays taken, its connections waiting for whoever accepts on the socket.
+ * Dropped without being closed, it is closed then.
+ */
+struct Kept
+    private[uv] fd: Option[i32]
+
+    /** Close the descriptor. Closing again does nothing. */
+    close(*self) = self.fd.take() match
+        Some(fd) -> _ = c_close(fd)   // the descriptor is gone whatever this answers
+        None -> ()
+
+impl Drop for Kept
+    drop(self) = self.fd match
+        Some(fd) -> _ = c_close(fd)
+        None -> ()
+
+// One call makes the duplicate and marks it close-on-exec, so there is no moment at which a child
+// started by another thread would inherit it.
+private kept_of[H: Handle](h: &H) -> Result[&Kept, Error]
+    val fd = c_fcntl(h.fileno()?, DUPFD_CLOEXEC, i32(0))
+
+    if fd < 0 then return Err(libuv.Error(-errno_location()[0]))
+
+    Ok(Kept(Some(fd)))
 
 /** A handle that arrived over a channel. */
 enum Passed

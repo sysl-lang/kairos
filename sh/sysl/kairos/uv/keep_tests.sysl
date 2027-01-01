@@ -1,0 +1,375 @@
+module sh.sysl.kairos.uv
+#if feature_uv
+@requires(posix)
+@tests
+
+// `Passing.keep`: the copy that holds a socket or a pipe open while it is in flight, and what it must
+// not do -- accept, read, hold a loop open, reach a child, or close a descriptor twice.
+//
+// Every wait here is under a limit, so a connection that goes to the wrong place fails its test
+// rather than holding up the ones after it.
+
+import sh.sysl.libuv
+import sh.sysl.libuv.ip4
+import sh.sysl.kairos.{Loop, event_loop}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
+import sysl.time.millis
+
+private text(bytes: []const u8) -> string = from_utf8_lossy(bytes)
+
+private loopback(port: int) -> libuv.Address = ip4("127.0.0.1", port).expect("a loopback address")
+
+private within[T](lp: &Loop[Uv], t: Task[T]) -> T =
+    lp.block_on(lp.timeout(millis(5000), t)).expect("ran").expect("the task ended in time")
+
+private channel_pair(io: &Uv) -> (&Pipe, &Pipe)
+    val (a, b) = libuv.socket_pair().expect("a socket pair")
+
+    (io.channel(a).expect("a channel"), io.channel(b).expect("a channel"))
+
+private async connected_pair(io: &Uv) -> (&Connection, &Connection)
+    val l = io.listen(loopback(0)).expect("listening")
+    val client = (await io.connect(loopback(l.port().expect("a port")))).expect("connected")
+    val server = (await l.accept()).expect("accepted")
+
+    l.close()
+    (client, server)
+
+// The one socket `m` carried.
+private socket_in(m: Message) -> &Socket
+    assert_eq(m.handles.len, 1)
+
+    m.handles[0] match
+        PassedSocket(s) -> s
+        PassedPipe(_) -> panic("a socket was sent")
+
+private extern "dup" keep_dup(fd: i32) -> i32
+private extern "close" keep_shut(fd: i32) -> i32
+private extern "fcntl" keep_fcntl(fd: i32, cmd: i32, ...) -> i32
+private extern "system" shell(command: *const u8) -> i32
+private extern "posix_openpt" open_pty(flags: i32) -> i32
+private extern "grantpt" grant_pty(fd: i32) -> i32
+private extern "unlockpt" unlock_pty(fd: i32) -> i32
+private extern "ptsname" name_of_pty(fd: i32) -> *const u8
+private extern "open" keep_open(name: *const u8, flags: i32, ...) -> i32
+
+private const GETFD: i32 = 1
+private const CLOEXEC: i32 = 1
+private const READ_WRITE: i32 = 2
+
+private is_open(fd: i32) -> bool = keep_fcntl(fd, GETFD) >= 0
+
+// The descriptor the kernel would hand out next, which rises with every one left open.
+private lowest_free() -> i32
+    val fd = keep_dup(2)
+
+    assert(fd >= 0, "a descriptor to probe with")
+    keep_shut(fd)
+    fd
+
+// Whether a child started by something other than libuv, which closes more than it is asked to, has
+// descriptor `fd`.
+private child_has(fd: i32) -> bool
+    val command: Buf[u8] = buf()
+
+    for b in s"[ -e /dev/fd/$fd ]".bytes do command.push(b)
+    command.push(0)
+
+    shell(&command[0]) == 0
+
+// -- In flight -------------------------------------------------------------------------------------
+
+// The listener is closed here before the other end has taken it, and every dial reaches that end
+// while the kept copy is still open.
+private async hand_over_a_listener(io: &Uv, dials: int) -> int
+    val (one, two) = channel_pair(io)
+    val l = io.listen(loopback(0)).expect("listening")
+    val port = l.port().expect("a port")
+    val kept = PassListener(l).keep().expect("kept")
+
+    (await one.write_handle("listen".bytes, PassListener(l))).expect("sent")
+    l.close()
+
+    val taken = socket_in((await two.read_handles()).expect("read")).listen().expect("listening")
+    var reached = 0
+
+    for i in 0..<dials
+        val client = (await io.connect(loopback(port))).expect("connected")
+        val server = (await taken.accept()).expect("accepted by the other end")
+
+        (await client.write(s"dial $i".bytes)).expect("written")
+        if text((await server.read()).expect("read")) == s"dial $i" then reached += 1
+        client.close()
+        server.close()
+
+    kept.close()
+    taken.close()
+    one.close()
+    two.close()
+    reached
+end hand_over_a_listener
+
+@test("a listener closed in flight works at the other end, and the kept copy takes none of its dials")
+kept_listener_in_flight()
+    val io = uv()
+    val lp = event_loop(io)
+
+    assert_eq(within(lp, hand_over_a_listener(io, 9)), 9)
+    lp.run()
+    assert(!io.on_loop().alive(), "everything was closed")
+
+private async hand_over_a_connection(io: &Uv) -> string
+    val (one, two) = channel_pair(io)
+    val (client, server) = await connected_pair(io)
+    val kept = PassConnection(server).keep().expect("kept")
+
+    (await one.write_handle("conn".bytes, PassConnection(server))).expect("sent")
+    server.close()
+
+    // Sent while the connection is in flight: the kept copy reads none of it.
+    (await client.write("asked".bytes)).expect("written")
+
+    val got = socket_in((await two.read_handles()).expect("read")).connection().expect("a connection")
+
+    kept.close()
+    assert_eq(text((await got.read()).expect("read")), "asked")
+    (await got.write("answered".bytes)).expect("written")
+
+    val heard = text((await client.read()).expect("read"))
+
+    got.close()
+    client.close()
+    one.close()
+    two.close()
+    heard
+end hand_over_a_connection
+
+@test("a connection closed in flight works at the other end, with every byte sent meanwhile")
+kept_connection_in_flight()
+    val io = uv()
+    val lp = event_loop(io)
+
+    assert_eq(within(lp, hand_over_a_connection(io)), "answered")
+    lp.run()
+    assert(!io.on_loop().alive(), "everything was closed")
+
+// -- What the copy holds open ----------------------------------------------------------------------
+
+private async dial_outcome(io: &Uv, port: int) -> string = (await io.connect(loopback(port))) match
+    Ok(c) ->
+        c.close()
+        "connected"
+    Err(e) -> e.name()
+
+@test("a listener's port answers while the kept copy is open, and refuses once it is closed")
+kept_listener_holds_its_port()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(loopback(0)).expect("listening")
+    val port = l.port().expect("a port")
+    val kept = PassListener(l).keep().expect("kept")
+
+    l.close()
+    lp.run()
+    assert_eq(within(lp, dial_outcome(io, port)), "connected")
+    kept.close()
+    assert_eq(within(lp, dial_outcome(io, port)), "ECONNREFUSED")
+    lp.run()
+
+@test("a kept connection or pipe holds the stream open: its end comes when the copy closes")
+kept_stream_ends_with_the_copy()
+    val io = uv()
+    val lp = event_loop(io)
+    val (client, server) = within(lp, connected_pair(io))
+    val (near, far) = io.socket_pair().expect("a pair")
+    val socket = PassConnection(server).keep().expect("kept")
+    val pipe = PassPipe(near).keep().expect("kept")
+
+    server.close()
+    near.close()
+    assert(lp.block_on(lp.timeout(millis(50), client.read())).expect("ran").is_none(), "still connected")
+    assert(lp.block_on(lp.timeout(millis(50), far.read())).expect("ran").is_none(), "still joined")
+
+    socket.close()
+    pipe.close()
+    assert_eq(within(lp, client.read()).expect("read").len, 0)
+    assert_eq(within(lp, far.read()).expect("read").len, 0)
+    client.close()
+    far.close()
+    lp.run()
+end kept_stream_ends_with_the_copy
+
+@test("a loop with only a kept copy left finishes, and the copy is still open")
+kept_holds_no_loop()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(loopback(0)).expect("listening")
+    val kept = PassListener(l).keep().expect("kept")
+
+    l.close()
+    lp.run()
+    assert(!io.on_loop().alive(), "the copy is not on the loop")
+    assert(is_open(kept.fd.expect("open")), "the copy outlives the loop's work")
+    kept.close()
+
+// -- Refusals --------------------------------------------------------------------------------------
+
+private refusal(h: Passing) -> string = h.keep() match
+    Ok(_) -> "kept"
+    Err(e) -> e.name()
+
+@test("a closed connection, listener or pipe is EBADF, before and after the loop has closed it")
+closed_is_refused()
+    val io = uv()
+    val lp = event_loop(io)
+    val (client, server) = within(lp, connected_pair(io))
+    val (near, far) = io.socket_pair().expect("a pair")
+    val l = io.listen(loopback(0)).expect("listening")
+
+    server.close()
+    near.close()
+    l.close()
+
+    for i in 0..<2
+        assert_eq(refusal(PassConnection(server)), "EBADF")
+        assert_eq(refusal(PassPipe(near)), "EBADF")
+        assert_eq(refusal(PassListener(l)), "EBADF")
+        client.close()
+        far.close()
+        lp.run()
+end closed_is_refused
+
+@test("a terminal is EINVAL, open or closed")
+terminal_is_refused()
+    val io = uv()
+    val lp = event_loop(io)
+    val master = open_pty(READ_WRITE)
+
+    assert(master >= 0, "a pseudo-terminal")
+    assert_eq(grant_pty(master), 0)
+    assert_eq(unlock_pty(master), 0)
+
+    val fd = keep_open(name_of_pty(master), READ_WRITE)
+
+    assert(fd >= 0, "the terminal's own end")
+
+    val t = io.adopt(fd).expect("adopted")
+
+    assert(t.is_terminal(), "opened as a terminal")
+    assert_eq(refusal(PassPipe(t)), "EINVAL")
+    t.close()
+    assert_eq(refusal(PassPipe(t)), "EINVAL")
+    lp.run()
+    keep_shut(master)
+end terminal_is_refused
+
+// The kernel's limits on one resource, `struct rlimit`.
+private struct Limits
+    soft: u64
+    hard: u64
+
+private extern "getrlimit" get_limits(what: i32, into: *Limits) -> i32
+private extern "setrlimit" set_limits(what: i32, from: *const Limits) -> i32
+
+#if macos
+private const OPEN_FILES: i32 = 8
+#else
+private const OPEN_FILES: i32 = 7
+#endif
+
+@test("with no descriptor left to give, keep answers EMFILE and the handle still works")
+no_descriptor_left()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(loopback(0)).expect("listening")
+    var was = Limits(0, 0)
+
+    assert_eq(get_limits(OPEN_FILES, &was), 0)
+
+    var none = Limits(u64(lowest_free()), was.hard)
+
+    assert_eq(set_limits(OPEN_FILES, &none), 0)
+
+    val said = refusal(PassListener(l))
+
+    assert_eq(set_limits(OPEN_FILES, &was), 0)
+    assert_eq(said, "EMFILE")
+    assert_eq(refusal(PassListener(l)), "kept")
+    l.close()
+    lp.run()
+end no_descriptor_left
+
+// -- The copy's own close --------------------------------------------------------------------------
+
+@test("closing twice, then dropping, closes one descriptor: another given its number stays open")
+closes_once()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(loopback(0)).expect("listening")
+    val other = close_twice(l)
+
+    assert(is_open(other), "nor did the drop close what has its number now")
+    keep_shut(other)
+    l.close()
+    lp.run()
+
+private close_twice(l: &Listener) -> i32
+    val kept = PassListener(l).keep().expect("kept")
+    val fd = kept.fd.expect("open")
+
+    kept.close()
+    assert(!is_open(fd), "closed")
+
+    val other = keep_dup(2)
+
+    assert_eq(other, fd)
+    kept.close()
+    assert(is_open(other), "the second close did nothing")
+    other
+
+private keep_and_drop(h: Passing) -> i32
+    val kept = h.keep().expect("kept")
+    val fd = kept.fd.expect("open")
+
+    assert(is_open(fd), "open while it is held")
+    fd
+
+@test("a copy dropped unclosed is closed: over many, no descriptor is left")
+dropped_is_closed()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(loopback(0)).expect("listening")
+    val (near, far) = io.socket_pair().expect("a pair")
+    val before = lowest_free()
+
+    for i in 0..<50
+        assert(!is_open(keep_and_drop(PassListener(l))), "the listener's copy was closed")
+        assert(!is_open(keep_and_drop(PassPipe(near))), "the pipe's copy was closed")
+
+    assert_eq(lowest_free(), before)
+    l.close()
+    near.close()
+    far.close()
+    lp.run()
+end dropped_is_closed
+
+// -- Children --------------------------------------------------------------------------------------
+
+@test("a child does not inherit the copy, as it does a plain duplicate")
+no_child_inherits_it()
+    val io = uv()
+    val lp = event_loop(io)
+    val l = io.listen(loopback(0)).expect("listening")
+    val kept = PassListener(l).keep().expect("kept")
+    val fd = kept.fd.expect("open")
+    val plain = keep_dup(fd)
+
+    assert_eq(keep_fcntl(fd, GETFD) & CLOEXEC, CLOEXEC)
+    assert(child_has(plain), "a plain duplicate is inherited")
+    assert(!child_has(fd), "the kept copy is not")
+    keep_shut(plain)
+    kept.close()
+    l.close()
+    lp.run()
+#endif

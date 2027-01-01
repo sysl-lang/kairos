@@ -389,7 +389,8 @@ lp.run()
 | `p.read()`, `p.write(bytes)`, `p.shutdown()` | `ByteStream`'s, on a `Pipe` as on a `Connection`; `p.is_terminal()` says which it is |
 | `io.spawn(file, args, env, cwd, stdin, stdout, stderr, env_add, extra)` | a `&Process`; each descriptor is `Inherit`, `Piped`, `Ignore` or `Channel`, `extra` lists descriptors 3 on, and a piped one is `proc.stdin()`, `proc.stdout()`, `proc.stderr()` or `proc.pipe(fd)` |
 | `io.channel(fd)` | the child's end of a `Channel`: a `&Pipe` that carries handles as well as bytes |
-| `ch.write_handle(bytes, h)` | a task sending `PassConnection(c)`, `PassListener(l)` or `PassPipe(p)` beside `bytes` over a channel; each side keeps, and closes, its own descriptor |
+| `ch.write_handle(bytes, h)` | a task sending `PassConnection(c)`, `PassListener(l)` or `PassPipe(p)` beside `bytes` over a channel; each side has, and closes, its own descriptor |
+| `h.keep()` | a `&Kept`: a bare duplicate of what `h` -- a `PassConnection`, `PassListener` or `PassPipe` -- names, which holds the socket open while it is in flight and never reads or accepts. Take it before `write_handle`, close your own handle when the write ends, and `kept.close()` when the other end replies |
 | `ch.read_handles()` | a task ending with a `Message`: the bytes, and each handle sent with them as `PassedSocket(s)` (taken with `s.connection()` or `s.listen()`) or `PassedPipe(p)` |
 | `proc.exit()`, `proc.kill(signum)`, `proc.pid()` | a task ending with how the child ended (`Exit`'s `status` or `signal`); `kill` after it has exited is `ESRCH`, never a signal to a process that has taken over its id |
 | `io.signal(signum)`, `io.signals(signum)` | a task ending at the next arrival; a `&Signals` whose `next()` is a task per arrival, and which `background()` stops holding the loop open |
